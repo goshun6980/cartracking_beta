@@ -330,7 +330,7 @@
                         </button>
                         <button onclick="manualGateAction('EXIT')"
                             class="py-2 px-3 bg-slate-600 hover:bg-slate-700 text-white font-bold text-xs rounded-xl shadow flex items-center justify-center gap-1 transition-all active:scale-95">
-                            <span class="material-symbols-outlined text-base">logout</span>出講
+                            <span class="material-symbols-outlined text-base">logout</span>出構
                         </button>
                     </div>
                     <div
@@ -421,6 +421,24 @@
                             class="px-3 py-2 bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300 font-bold text-xs rounded-xl transition-colors">
                             ログアウト
                         </button>
+                    </div>
+                </div>
+
+                <!-- GAS 1日累計処理時間モニター -->
+                <div
+                    class="bg-white dark:bg-slate-900 p-4 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm space-y-2">
+                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-1 text-xs">
+                        <span class="font-bold flex items-center gap-1.5 text-slate-800 dark:text-slate-200">
+                            <span class="material-symbols-outlined text-brand-600 dark:text-brand-400 text-base">speed</span>
+                            本日のGAS累計処理時間（目安上限: 90分）
+                        </span>
+                        <span id="gasExecTimeText" class="font-mono font-bold text-slate-600 dark:text-slate-300">
+                            計測データなし (0分0秒 / 90分)
+                        </span>
+                    </div>
+                    <div class="w-full bg-slate-200 dark:bg-slate-800 h-2 rounded-full overflow-hidden">
+                        <div id="gasExecTimeBar" class="bg-emerald-500 h-full rounded-full transition-all duration-500"
+                            style="width: 0%;"></div>
                     </div>
                 </div>
 
@@ -610,7 +628,7 @@
             currentView: 'map',
             theme: localStorage.getItem('fleet_theme') || 'system',
             gasUrl: localStorage.getItem('fleet_gas_url') || '',
-            wakeLockEnabled: localStorage.getItem('fleet_wakelock') === 'true', // ★ 追加: 常時画面オン設定
+            wakeLockEnabled: localStorage.getItem('fleet_wakelock') === 'true',
 
             vehicles: {},
             historyLogs: [],
@@ -622,12 +640,14 @@
             isTracking: false,
             activeDriverVehicleId: "",
             lastPos: null,
-            latestGpsLog: null, // ★ 追加: 30秒定期送信用の最新位置情報バッファ
+            latestGpsLog: null,
+            hasSentInitialGps: false,
             wakeLockSentinel: null,
 
             // Sync Health
             lastNetworkCommunication: null,
             isCurrentlyOffline: false,
+            gasExecutionStats: null,
 
             // Manual Reload CoolDown state
             reloadCooldown: 0,
@@ -653,9 +673,12 @@
 
         async function loadGitHubConfig() {
             try {
-                const configUrl = new URL('config.json', window.location.href).href;
-                const res = await fetch(configUrl, { cache: 'no-store' });
-                if (!res.ok) throw new Error('config.json を取得できません');
+                // config_3.json を優先し、存在しない場合は config.json にフォールバック
+                let res = await fetch(new URL('config_3.json', window.location.href).href, { cache: 'no-store' });
+                if (!res.ok) {
+                    res = await fetch(new URL('config.json', window.location.href).href, { cache: 'no-store' });
+                }
+                if (!res.ok) throw new Error('設定JSONを取得できません');
                 const cfg = await res.json();
 
                 if (cfg.gasUrl && !state.gasUrl) state.gasUrl = cfg.gasUrl;
@@ -671,7 +694,7 @@
                 updateTimerSettingsUI();
                 return cfg;
             } catch (e) {
-                console.warn('config.json load failed:', e);
+                console.warn('config load failed:', e);
                 return null;
             }
         }
@@ -858,6 +881,8 @@
                 v.isInside = true;
                 v.entryGateName = gateName;
                 v.entryTime = timestamp.toISOString();
+                v.online = true;
+                v.lastUpdated = timestamp.toISOString();
             }
 
             if (vehicleId === state.activeDriverVehicleId) {
@@ -882,6 +907,8 @@
                 v.isInside = false;
                 v.entryGateName = "";
                 v.entryTime = null;
+                v.online = true;
+                v.lastUpdated = timestamp.toISOString();
             }
 
             if (vehicleId === document.getElementById('driverVehicleSelect').value) {
@@ -1009,7 +1036,7 @@
             }
         }
 
-        // ★ 修正: toggleGpsTracking 関数（GPS取得はwatchPositionで毎秒リアルタイム監視、GASへの位置送信のみ30秒間隔）
+        // GPS取得はwatchPositionで毎秒リアルタイム監視、GASへの位置送信のみ30秒間隔、停止後5分で自動オフライン
         async function toggleGpsTracking() {
             if (state.isTracking) {
                 if (state.gpsWatchId) navigator.geolocation.clearWatch(state.gpsWatchId);
@@ -1017,6 +1044,7 @@
                 state.gpsWatchId = null;
                 state.gpsIntervalId = null;
                 state.latestGpsLog = null;
+                state.hasSentInitialGps = false;
                 state.isTracking = false;
 
                 // Wake Lock 解放
@@ -1027,11 +1055,18 @@
                     state.wakeLockSentinel = null;
                 }
 
+                // 送信停止時点の時刻を記録（GAS側で5分経過後に自動オフライン化）
+                const vId = state.activeDriverVehicleId;
+                if (vId && state.vehicles[vId]) {
+                    state.vehicles[vId].lastUpdated = new Date().toISOString();
+                    refreshLocalUI();
+                }
+
                 document.getElementById('toggleGpsBtn').classList.replace('bg-rose-600', 'bg-brand-600');
                 document.getElementById('toggleGpsBtn').innerHTML = `<span class="material-symbols-outlined text-lg">play_arrow</span> 送信開始`;
-                document.getElementById('driverStatusText').innerText = "停止中";
+                document.getElementById('driverStatusText').innerText = "停止中 (5分後に自動オフライン)";
                 document.getElementById('driverStatusText').className = "text-xs font-bold text-slate-400";
-                showToast("位置情報の送信を停止しました", "info");
+                showToast("位置情報の送信を停止しました（5分後に自動でオフラインになります）", "info");
             } else {
                 if (!navigator.geolocation) {
                     showToast("お使いの端末は位置情報送信に対応していません", "warning");
@@ -1046,6 +1081,7 @@
 
                 state.isTracking = true;
                 state.latestGpsLog = null;
+                state.hasSentInitialGps = false;
                 document.getElementById('toggleGpsBtn').classList.replace('bg-brand-600', 'bg-rose-600');
                 document.getElementById('toggleGpsBtn').innerHTML = `<span class="material-symbols-outlined text-lg">stop</span> 送信停止`;
                 document.getElementById('driverStatusText').innerText = "リアルタイム送信中";
@@ -1081,7 +1117,6 @@
             }
         }
 
-        // ★ 修正: handleGpsPosition 関数（ゲート判定とUI更新は即時実行、GAS送信はバッファへ保存して30秒ごとに送信）
         function handleGpsPosition(pos) {
             const { latitude, longitude, speed, heading } = pos.coords;
             const now = new Date();
@@ -1148,8 +1183,10 @@
             const pwdInput = document.getElementById('adminPasswordInput').value;
             let adminPassword = "Admin";
             try {
-                const configUrl = new URL('config.json', window.location.href).href;
-                const res = await fetch(configUrl, { cache: 'no-store' });
+                let res = await fetch(new URL('config_3.json', window.location.href).href, { cache: 'no-store' });
+                if (!res.ok) {
+                    res = await fetch(new URL('config.json', window.location.href).href, { cache: 'no-store' });
+                }
                 if (res.ok) {
                     const cfg = await res.json();
                     if (cfg.admin && typeof cfg.admin.password === 'string' && cfg.admin.password) adminPassword = cfg.admin.password;
@@ -1169,6 +1206,7 @@
             document.getElementById('adminAuthCard').classList.add('hidden');
             document.getElementById('adminPanel').classList.remove('hidden');
             renderAdminTable();
+            updateGasExecutionStatsUI();
         }
 
         function adminLogout() {
@@ -1307,11 +1345,17 @@
         async function toggleVehicleOnlineStatus(id) {
             if (!state.vehicles[id]) return;
             const next = !state.vehicles[id].online;
-            if (!state.gasUrl) { state.vehicles[id].online = next; refreshLocalUI(); return; }
+            if (!state.gasUrl) {
+                state.vehicles[id].online = next;
+                if (next) state.vehicles[id].lastUpdated = new Date().toISOString();
+                refreshLocalUI();
+                return;
+            }
 
             showToast("ステータスを更新中...", "info");
             if (await setVehicleOnlineOnGAS(id, next)) {
                 state.vehicles[id].online = next;
+                if (next) state.vehicles[id].lastUpdated = new Date().toISOString();
                 refreshLocalUI();
                 showToast(`車両 ${id} のステータスを変更しました`, "success");
             }
@@ -1404,6 +1448,11 @@
                 const data = await gasRequest('getVehicles');
                 const incoming = (data && data.vehicles && typeof data.vehicles === 'object') ? data.vehicles : {};
 
+                if (data && data.executionStats) {
+                    state.gasExecutionStats = data.executionStats;
+                    updateGasExecutionStatsUI();
+                }
+
                 state.vehicles = incoming;
                 lastGoodVehicleSnapshot = { ...incoming };
                 refreshLocalUI();
@@ -1420,6 +1469,36 @@
                 handleSyncOfflineState();
             } finally {
                 showLoadingIndicators(false);
+            }
+        }
+
+        function updateGasExecutionStatsUI() {
+            const textElem = document.getElementById('gasExecTimeText');
+            const barElem = document.getElementById('gasExecTimeBar');
+            if (!textElem || !barElem || !state.gasExecutionStats) return;
+
+            const totalMs = Number(state.gasExecutionStats.totalMs) || 0;
+            const limitMin = Number(state.gasExecutionStats.limitMinutes) || 90;
+
+            const totalSec = Math.floor(totalMs / 1000);
+            const mins = Math.floor(totalSec / 60);
+            const secs = totalSec % 60;
+
+            const limitMs = limitMin * 60 * 1000;
+            const percent = Math.min(100, (totalMs / limitMs) * 100);
+
+            textElem.innerText = `${mins}分${secs}秒 / ${limitMin}分 (${percent.toFixed(1)}%)`;
+            barElem.style.width = `${percent}%`;
+
+            if (percent >= 85) {
+                barElem.className = "bg-rose-500 h-full rounded-full transition-all duration-500";
+                textElem.className = "font-mono font-bold text-rose-600 dark:text-rose-400";
+            } else if (percent >= 70) {
+                barElem.className = "bg-amber-500 h-full rounded-full transition-all duration-500";
+                textElem.className = "font-mono font-bold text-amber-600 dark:text-amber-400";
+            } else {
+                barElem.className = "bg-emerald-500 h-full rounded-full transition-all duration-500";
+                textElem.className = "font-mono font-bold text-slate-600 dark:text-slate-300";
             }
         }
 
@@ -1823,14 +1902,13 @@
 
         function openConfigModal() {
             document.getElementById('cfgGasUrl').value = state.gasUrl || '';
-            document.getElementById('cfgWakeLock').checked = state.wakeLockEnabled; // ★ 追加
+            document.getElementById('cfgWakeLock').checked = state.wakeLockEnabled;
             updateShareUrl();
             document.getElementById('configModal').classList.remove('hidden');
         }
 
         function closeConfigModal() { document.getElementById('configModal').classList.add('hidden'); }
 
-        // ★ 修正: saveConfigModal 関数（Wake Lock 設定の保存処理を追加）
         function saveConfigModal() {
             state.gasUrl = document.getElementById('cfgGasUrl').value.trim();
             state.wakeLockEnabled = document.getElementById('cfgWakeLock').checked;
@@ -2028,7 +2106,7 @@
             }
 
             if (state.gasUrl) {
-                showToast("スプレッドシートへ状態保存中...", "info");
+                showToast("スプレッドシートへ状態保存中（5分後に自動オフライン）...", "info");
                 await sendGateEventToGAS(vId, eventType, gateName, now);
                 await fetchVehiclesFromGAS(false);
             }
