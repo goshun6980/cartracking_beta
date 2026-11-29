@@ -1556,7 +1556,8 @@
         function startFastPolling() {
             const fetchIntervalMs = (state.intervals && state.intervals.fetchSeconds ? state.intervals.fetchSeconds : 60) * 1000;
             setInterval(() => {
-                if (state.gasUrl && !state.isLoadingVehicles && !state.isTracking) {
+                // 「地図」タブを開いている場合のみ、60秒ごとに自動再読み込みを実施
+                if (state.currentView === 'map' && state.gasUrl && !state.isLoadingVehicles && !state.isTracking) {
                     fetchVehiclesFromGAS(false);
                 }
                 evaluateSyncHealth();
@@ -1834,10 +1835,11 @@
             });
             document.getElementById(`view-${viewName}`).classList.remove('hidden');
 
-            if (viewName === 'map' && map) {
-                setTimeout(() => map.invalidateSize(), 200);
-            } else if (viewName === 'driver' || (viewName === 'admin' && state.adminAuthenticated)) {
-                fetchVehiclesFromGAS(true);
+            if (viewName === 'map') {
+                if (map) setTimeout(() => map.invalidateSize(), 200);
+                if (state.gasUrl && !state.isLoadingVehicles && !state.isTracking) {
+                    fetchVehiclesFromGAS(false);
+                }
             }
 
             ['map', 'driver', 'admin'].forEach(v => {
