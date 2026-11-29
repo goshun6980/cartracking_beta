@@ -1,5 +1,5 @@
 /**
- * 運行状況アプリ用 GASバックエンドコード (完全版・無料入構＆アイコン対応)
+ * 運行状況アプリ用 GASバックエンドコード (完全版・5分自動オフライン & 処理時間計測対応)
  */
 function doGet(e) {
   return handleRequest(e);
@@ -10,6 +10,7 @@ function doPost(e) {
 }
 
 function handleRequest(e) {
+  var startTime = new Date().getTime();
   var lock = LockService.getScriptLock();
   try {
     lock.waitLock(10000);
@@ -29,7 +30,11 @@ function handleRequest(e) {
     }
 
     if (action === "getVehicles") {
-      return makeJsonResponse({ ok: true, vehicles: getVehiclesFromSheet() });
+      return makeJsonResponse({
+        ok: true,
+        vehicles: getVehiclesFromSheet(),
+        executionStats: getDailyExecutionStats()
+      });
     } else if (action === "updatePosition") {
       updatePositionInSheet(payload.vehicleId, payload.log);
       return makeJsonResponse({ ok: true });
@@ -56,6 +61,8 @@ function handleRequest(e) {
   } catch (error) {
     return makeJsonResponse({ ok: false, error: error.toString() });
   } finally {
+    var elapsedMs = new Date().getTime() - startTime;
+    recordDailyExecutionTime(elapsedMs);
     lock.releaseLock();
   }
 }
@@ -77,11 +84,25 @@ function getVehiclesFromSheet() {
   var data = sheet.getDataRange().getValues();
   if (data.length <= 1) return {};
 
+  var now = new Date().getTime();
+  var fiveMinutes = 5 * 60 * 1000;
   var vehicles = {};
+  
   for (var i = 1; i < data.length; i++) {
     var row = data[i];
     var id = String(row[0]);
     if (!id) continue;
+
+    var isOnline = Boolean(row[8]);
+    var lastUpdatedDate = row[9] ? new Date(row[9]) : new Date();
+    var lastUpdatedTime = lastUpdatedDate.getTime();
+
+    // オンライン状態で最終更新(LastUpdated)から5分以上経過している場合は自動的にオフラインにする
+    if (isOnline && (now - lastUpdatedTime > fiveMinutes)) {
+      isOnline = false;
+      sheet.getRange(i + 1, 9).setValue(false);
+    }
+
     vehicles[id] = {
       id: id,
       name: String(row[1] || ""),
@@ -91,8 +112,8 @@ function getVehiclesFromSheet() {
       lng: Number(row[5]) || 136.9686,
       speed: Number(row[6]) || 0,
       heading: Number(row[7]) || 0,
-      online: Boolean(row[8]),
-      lastUpdated: row[9] ? new Date(row[9]).toISOString() : new Date().toISOString(),
+      online: isOnline,
+      lastUpdated: lastUpdatedDate.toISOString(),
       isInside: Boolean(row[10]),
       entryGateName: String(row[11] || ""),
       entryTime: row[12] ? new Date(row[12]).toISOString() : null,
@@ -118,6 +139,9 @@ function recordGateEventInSheet(vehicleId, eventType, gateName, timestampStr) {
     for (var i = 1; i < data.length; i++) {
       if (String(data[i][0]) === String(vehicleId)) {
         var isInside = (eventType === 'ENTRY');
+        // 入出構ボタン押下時はオンラインにし、LastUpdatedを現在時刻に更新（5分後に自動オフライン）
+        currentSheet.getRange(i + 1, 9).setValue(true);
+        currentSheet.getRange(i + 1, 10).setValue(timestampStr);
         currentSheet.getRange(i + 1, 11).setValue(isInside);
         currentSheet.getRange(i + 1, 12).setValue(isInside ? gateName : "");
         currentSheet.getRange(i + 1, 13).setValue(isInside ? timestampStr : "");
@@ -207,6 +231,9 @@ function setVehicleOnlineInSheet(id, online) {
   for (var i = 1; i < data.length; i++) {
     if (String(data[i][0]) === String(id)) {
       sheet.getRange(i + 1, 9).setValue(online);
+      if (online) {
+        sheet.getRange(i + 1, 10).setValue(new Date().toISOString());
+      }
       break;
     }
   }
@@ -236,4 +263,47 @@ function getHistoryFromSheet(dateStr) {
     logs.push({ id: String(row[0]), time: new Date(row[1]).toISOString(), speed: Number(row[2]), lat: Number(row[3]), lng: Number(row[4]) });
   }
   return logs;
+}
+
+// ==========================================
+// GAS 1日累計処理時間の保存・取得（JST基準）
+// ==========================================
+function getTodayDateStringJST() {
+  return Utilities.formatDate(new Date(), "Asia/Tokyo", "yyyy-MM-dd");
+}
+
+function recordDailyExecutionTime(elapsedMs) {
+  if (!elapsedMs || elapsedMs < 0) return;
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var today = getTodayDateStringJST();
+    var savedDate = props.getProperty("GAS_EXEC_DATE");
+    var totalMs = Number(props.getProperty("GAS_EXEC_TOTAL_MS")) || 0;
+
+    if (savedDate !== today) {
+      totalMs = elapsedMs;
+    } else {
+      totalMs += elapsedMs;
+    }
+
+    props.setProperties({
+      "GAS_EXEC_DATE": today,
+      "GAS_EXEC_TOTAL_MS": String(totalMs)
+    });
+  } catch (e) {
+    // プロパティ保存エラー時はメイン処理を妨げないよう無視
+  }
+}
+
+function getDailyExecutionStats() {
+  var props = PropertiesService.getScriptProperties();
+  var today = getTodayDateStringJST();
+  var savedDate = props.getProperty("GAS_EXEC_DATE");
+  var totalMs = (savedDate === today) ? (Number(props.getProperty("GAS_EXEC_TOTAL_MS")) || 0) : 0;
+
+  return {
+    date: today,
+    totalMs: totalMs,
+    limitMinutes: 90
+  };
 }
